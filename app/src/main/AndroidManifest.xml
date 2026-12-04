@@ -238,8 +238,29 @@
             android:exported="false"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
+android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- 三连击斩杀后的「是它吗」确认弹窗（v1.11.0）
+             注意：刻意不设 launchMode。
+             若设 singleInstance/singleTask，第二次三连击会复用旧实例并走
+             onNewIntent，而本界面在 onCreate 里锁定包名 → 会显示上一次的目标，
+             属于严重错误。改用独立 taskAffinity + CLEAR_TASK 标志实现
+             「同屏只有一个确认窗」且每次都重新读取意图。 -->
+        <activity
+            android:name=".ui.KillConfirmActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:taskAffinity="com.zhiwei.security.killconfirm"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- 病毒应用手动选择器（三连击斩错后的改选入口，v1.11.0） -->
+        <activity
+            android:name=".ui.VirusPickerActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.MyApplication" />
     </application>
 
 </manifest>

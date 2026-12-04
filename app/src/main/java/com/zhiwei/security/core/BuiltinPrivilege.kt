@@ -40,7 +40,7 @@ object BuiltinPrivilege {
     }
 
     /** 服务端内核版本（协议版本，第三方可据此兼容） */
-    const val CORE_VERSION = "1.10.0"
+    const val CORE_VERSION = "1.11.0"
 
     /** 协议版本（与 ZhiweiApiService.VERSION 保持一致） */
     const val PROTOCOL_VERSION = 2

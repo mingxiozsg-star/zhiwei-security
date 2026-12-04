@@ -2,6 +2,7 @@ package com.zhiwei.security.service
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
@@ -9,10 +10,15 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 import com.zhiwei.security.core.AppScanner
+import com.zhiwei.security.core.ForegroundProbe
+import com.zhiwei.security.core.KillWatch
 import com.zhiwei.security.core.KnownSafeApps
+import com.zhiwei.security.core.NotifHelper
 import com.zhiwei.security.core.PanicKill
 import com.zhiwei.security.core.Prefs
 import com.zhiwei.security.core.Privilege
+import com.zhiwei.security.core.SecurityJournal
+import com.zhiwei.security.ui.KillConfirmActivity
 import kotlin.concurrent.thread
 
 /**
@@ -20,9 +26,12 @@ import kotlin.concurrent.thread
  * 运行在独立 :volguard 进程，由系统绑定托管——主进程被杀也会自动拉起
  *
  * 三大职责：
- * 1. 音量上键三连击（1.5秒内）→ 斩杀所有第三方应用（PanicKill）
+ * 1. 音量键三连击（2 秒内）→ 点杀当前前台应用 → 弹出「是它吗」确认窗
  * 2. 软件音量攻击检测：前台第三方应用无按键操作却把音量拉满 → 斩杀该应用
  * 3. 无障碍霸占检测：危险应用通过无障碍霸屏导致用户无法操作 → 斩杀+吊销其无障碍
+ *
+ * v1.11.0 拦截机制加固：斩杀命中后武装 KillWatch 观察窗，
+ * 被斩应用在 90 秒内自愈重启重回前台 → 静默二次斩杀（不弹窗、不播报）。
  */
 class ZhiweiAccessibilityService : AccessibilityService() {
 
@@ -47,6 +56,7 @@ class ZhiweiAccessibilityService : AccessibilityService() {
         override fun run() {
             checkVolumeAbuse()
             checkScreenHijack()
+            checkKillWatch()
             handler.postDelayed(this, 1_000L)
         }
     }
@@ -114,22 +124,62 @@ class ZhiweiAccessibilityService : AccessibilityService() {
     }
 
     private fun triggerPanicKill() {
-        Toast.makeText(this, "🚨 知微安全：紧急封锁已触发", Toast.LENGTH_LONG).show()
-        // 触觉反馈：长按震感确认斩杀已触发
+        Toast.makeText(this, "⚡ 知微安全：正在斩杀当前前台应用", Toast.LENGTH_SHORT).show()
+        // 触觉反馈：确认斩杀已触发
         try {
             val vib = getSystemService(VIBRATOR_SERVICE) as android.os.Vibrator
             vib.vibrate(android.os.VibrationEffect.createOneShot(400, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
         } catch (e: Throwable) { }
+
+        // 锁定斩杀瞬间的前台包名（关键：必须在异步之前取，杀完就查不到了）
+        val target = foregroundPkg.takeIf { it.isNotEmpty() }
+            ?: ForegroundProbe.fromUsageStats(this)
+        val lockedPkg = if (target != null && ForegroundProbe.isKillable(this, target)) target else ""
+        val lockedName = if (lockedPkg.isEmpty()) "" else ForegroundProbe.labelOf(this, lockedPkg)
+
         thread {
-            // freeze=true：除自己外的非系统应用全部禁止运行，10 秒后自动恢复
-            val killed = PanicKill.killAllThirdParty(this, freeze = Prefs.lockdownFreezeEnabled)
-            val msg = if (killed >= 0)
-                "${killed} 个第三方应用已禁止运行，${PanicKill.LOCKDOWN_MS / 1000} 秒后恢复"
-            else
-                "已清理 ${-killed} 个第三方应用后台进程（前台应用需激活提权通道才能强杀）"
-            com.zhiwei.security.core.NotifHelper.alert(this, "🚨 紧急封锁完成", msg)
-            handler.post {
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            var killed = false
+            var watchSeq = 0L
+            if (lockedPkg.isNotEmpty()) {
+                // 只斩杀当前前台这一个应用，而非全量第三方
+                killed = PanicKill.killOne(this, lockedPkg)
+                // 补一刀解冻，防止之前被 suspend 残留导致用户点不开
+                if (killed && Privilege.isReady) {
+                    try { Privilege.exec("am unsuspend --user 0 $lockedPkg") } catch (e: Throwable) { }
+                }
+                // 武装自愈压制：90 秒内它再敢回前台就继续静默斩杀
+                if (killed) watchSeq = KillWatch.arm(this, lockedPkg)
+                SecurityJournal.log(
+                    "紧急斩杀",
+                    "三连击 → 点杀前台 $lockedPkg（$lockedName），强杀${if (killed) "成功" else "失败"}"
+                )
+            } else {
+                SecurityJournal.log("紧急斩杀", "三连击 → 未锁定到可斩杀的前台应用（桌面/系统/自身）")
+            }
+
+            // 回桌面：确保恶意应用界面已不在用户眼前
+            try {
+                startActivity(Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (e: Throwable) { }
+
+            // 弹确认窗：锁定包名+名称，让用户判断是不是它
+            val confirm = KillConfirmActivity.intent(
+                this, lockedPkg, lockedName, killed, watchSeq = watchSeq
+            )
+            try {
+                startActivity(confirm)
+            } catch (e: Throwable) {
+                // Activity 被系统拦截 → 退回通知栏兜底，绝不静默吞掉
+                NotifHelper.alert(
+                    this@ZhiweiAccessibilityService,
+                    if (lockedPkg.isNotEmpty()) "⚡ 已斩杀 $lockedName" else "⚡ 未锁定到目标",
+                    if (lockedPkg.isNotEmpty()) "点击确认是否删除该应用，或改选其他应用"
+                    else "点击手动选择真正的病毒应用",
+                    confirm
+                )
             }
         }
     }
@@ -173,6 +223,32 @@ class ZhiweiAccessibilityService : AccessibilityService() {
         lastMusicVolume = current
     }
 // ========== 3. 无障碍霸占检测 ==========
+
+    /**
+     * 自愈重启压制：斩杀后 90 秒观察窗内，若被斩应用再次爬回前台，
+     * 静默二次斩杀（不弹窗、不播报），把拉活链扼住在第一轮。
+     */
+    private fun checkKillWatch() {
+        val armed = KillWatch.armedPkg(this)
+        if (armed.isEmpty()) return
+        val fg = foregroundPkg
+        if (fg.isEmpty() || fg != armed) return
+        if (!KillWatch.shouldReKill(this, fg)) return
+        thread {
+            val ok = PanicKill.killOne(this, fg)
+            SecurityJournal.log(
+                "紧急斩杀",
+                "$fg 斩杀后自愈重启被压制（第 2 次强杀${if (ok) "成功" else "失败"}）"
+            )
+            // 拉回桌面，不让它继续占屏
+            try {
+                startActivity(Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (e: Throwable) { }
+        }
+    }
 
     // F1 悬浮窗霸屏：返回键连按记录
     private var backPressTimes = LongArray(0)
@@ -239,6 +315,8 @@ class ZhiweiAccessibilityService : AccessibilityService() {
                     // 切换应用视为用户操作的证据
                     lastUserInteractionAt = System.currentTimeMillis()
                 }
+                // 同步到全局前台取证器（其他进程/服务可零延迟读取）
+                ForegroundProbe.a11yForeground = pkg
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_SCROLLED,

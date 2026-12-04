@@ -24,6 +24,7 @@ import com.zhiwei.security.ZhiweiApp
 import com.zhiwei.security.core.AppScanner
 import com.zhiwei.security.core.NotifHelper
 import com.zhiwei.security.core.BehaviorGuard
+import com.zhiwei.security.core.ForegroundProbe
 import com.zhiwei.security.core.PermissionRevoker
 import android.util.Log
 import kotlin.concurrent.thread
@@ -96,26 +97,64 @@ private var wakeLock: PowerManager.WakeLock? = null
                             volChangeTimes = LongArray(0)
                             volChangeDirs = IntArray(0)
                             android.widget.Toast.makeText(this@ProtectService,
-                                "🚨 知微安全：紧急封锁已触发", android.widget.Toast.LENGTH_LONG).show()
-                            thread {
-                                val killed = com.zhiwei.security.core.PanicKill
-                                    .killAllThirdParty(this@ProtectService, freeze = Prefs.lockdownFreezeEnabled)
-                                handler.post {
-                                    val msg = if (killed >= 0)
-                                        "${killed} 个第三方应用已禁止运行，${com.zhiwei.security.core.PanicKill.LOCKDOWN_MS / 1000} 秒后恢复"
-                                    else
-                                        "已清理 ${-killed} 个第三方应用后台进程（前台应用需激活提权通道才能强杀）"
-                                    android.widget.Toast.makeText(this@ProtectService,
-                                        msg, android.widget.Toast.LENGTH_LONG).show()
-                                    NotifHelper.alert(this@ProtectService, "🚨 紧急封锁完成", msg)
-                                }
-                            }
+                                "⚡ 知微安全：正在斩杀当前前台应用", android.widget.Toast.LENGTH_SHORT).show()
+                            // 兜底通道同样只点杀前台一个，并弹确认窗（与无障碍通道行为一致）
+                            panicKillForeground()
                         }
                     }
                     lastVolValue = v
                 }
             } catch (e: Throwable) { }
             handler.postDelayed(this, 300L)
+        }
+    }
+
+    /**
+     * 兜底通道的紧急斩杀：只点杀当前前台一个应用，然后弹「是它吗」确认窗。
+     * 行为必须与无障碍通道（ZhiweiAccessibilityService.triggerPanicKill）完全一致，
+     * 避免两条通道给出不同的处置语义。
+     */
+    private fun panicKillForeground() {
+        // 必须先取前台包再杀：杀完 UsageStats 立刻变成桌面
+        val target = getForegroundPackage()
+        val lockedPkg = if (target != null && ForegroundProbe.isKillable(this, target)) target else ""
+        val lockedName = if (lockedPkg.isEmpty()) "" else ForegroundProbe.labelOf(this, lockedPkg)
+
+        thread {
+            var killed = false
+            var watchSeq = 0L
+            if (lockedPkg.isNotEmpty()) {
+                killed = com.zhiwei.security.core.PanicKill.killOne(this, lockedPkg)
+                // 武装自愈压制：与该包名共享观察窗（文件级状态，跨进程可见）
+                if (killed) watchSeq = com.zhiwei.security.core.KillWatch.arm(this, lockedPkg)
+                SecurityJournal.log(
+                    "紧急斩杀",
+                    "兜底通道狂按 → 点杀前台 $lockedPkg（$lockedName），强杀${if (killed) "成功" else "失败"}"
+                )
+            } else {
+                SecurityJournal.log("紧急斩杀", "兜底通道狂按 → 未锁定到可斩杀的前台应用")
+            }
+
+            try {
+                startActivity(Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (e: Throwable) { }
+
+            val confirm = com.zhiwei.security.ui.KillConfirmActivity.intent(
+                this, lockedPkg, lockedName, killed, watchSeq = watchSeq
+            )
+            try {
+                startActivity(confirm)
+            } catch (e: Throwable) {
+                NotifHelper.alert(
+                    this,
+                    if (lockedPkg.isNotEmpty()) "⚡ 已斩杀 $lockedName" else "⚡ 未锁定到目标",
+                    "点击确认是否删除该应用，或改选其他应用",
+                    confirm
+                )
+            }
         }
     }
 
@@ -351,11 +390,48 @@ private var wakeLock: PowerManager.WakeLock? = null
         return foreground
     }
 
+    /**
+     * 自愈重启压制补斩：被斩应用在观察窗内重回前台时立即静默再杀。
+     * 不弹确认窗（上一轮已经弹过）、不播报，只把界面拉回桌面并记审计日志。
+     */
+    private fun reKillForeground(pkg: String) {
+        thread {
+            try {
+                val ok = com.zhiwei.security.core.PanicKill.killOne(this, pkg)
+                SecurityJournal.log(
+                    "紧急斩杀",
+                    "$pkg 斩杀后自愈重启被压制（第 2 次强杀${if (ok) "成功" else "失败"}）"
+                )
+                startActivity(Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (e: Throwable) { }
+        }
+    }
+
     private fun checkForegroundApp() {
-        if (!Prefs.interceptEnabled) return
         // 屏幕熄灭时不检查，省电
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         if (!pm.isInteractive) return
+
+        // ---- 自愈重启压制（优先于黑名单拦截，且独立于 interceptEnabled 开关）----
+        // 无障碍通道已在跑时让位：它 1 秒一轮、取的是无障碍实时前台，比这里更准，
+        // 两边同时补斩只会重复 force-stop 并把同一次压制记成两条日志。
+        // 先看观察窗是否武装：未武装时完全不调用 UsageStats，避免无谓开销。
+        if (!isA11yEnabled()) {
+            val armed = com.zhiwei.security.core.KillWatch.armedPkg(this)
+            if (armed.isNotEmpty()) {
+                val fg = getForegroundPackage()
+                if (fg != null && fg == armed &&
+                    com.zhiwei.security.core.KillWatch.shouldReKill(this, fg)) {
+                    reKillForeground(fg)
+                    return
+                }
+            }
+        }
+
+        if (!Prefs.interceptEnabled) return
 
         val foreground = getForegroundPackage() ?: return
         if (foreground == packageName) return // 自己不管

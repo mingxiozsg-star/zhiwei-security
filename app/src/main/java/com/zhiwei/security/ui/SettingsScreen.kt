@@ -164,7 +164,7 @@ fun SettingsScreen(navController: NavController) {
             SwitchItem("前台应用拦截", "黑名单/恶意应用进入前台时自动强杀并警告", intercept) {
                 intercept = it; Prefs.interceptEnabled = it
             }
-            SwitchItem("音量键管控", "无障碍 3 连击（或兜底通道 2 秒内上下交替 5 次）斩杀全部第三方应用；检测软件恶意拉满音量", volumeGuard) {
+            SwitchItem("音量键管控", "无障碍三连击（或兜底通道 2 秒内上下交替 5 次）只斩杀当前前台应用，随后弹窗确认是否删除；斩错可改选真正的病毒应用", volumeGuard) {
                 volumeGuard = it; Prefs.volumeGuardEnabled = it
             }
             SwitchItem("无障碍霸占管控", "检测霸屏锁机行为，仅对确认病毒执行处置（内置白名单与高分应用自动豁免）", a11yGuard) {

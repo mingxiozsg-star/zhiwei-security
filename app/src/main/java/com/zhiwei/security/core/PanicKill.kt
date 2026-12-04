@@ -44,6 +44,9 @@ object PanicKill {
     /** 紧急封锁窗口（毫秒）：期间第三方应用被冻结，期满自动恢复 */
     const val LOCKDOWN_MS = 10_000L
 
+    /** 提权桥梁包名集合（对外暴露只读，供前台取证判定豁免） */
+    fun bridgePackages(): Set<String> = BRIDGE_PKGS
+
     @Volatile private var lockdownUntil = 0L
     @Volatile private var lockdownRunning = false
     private val mainHandler = Handler(Looper.getMainLooper())

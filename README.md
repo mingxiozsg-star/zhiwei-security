@@ -2,8 +2,8 @@
 
 一款专注于**安全防护**的 Android 应用，参考游龙安全护盾重新实现，只做安全功能，无任何花活。
 
-当前版本 **v1.10.0**（versionCode 22）
-Current version **v1.10.0** (versionCode 22)
+当前版本 **v1.11.0**（versionCode 23）
+Current version **v1.11.0** (versionCode 23)
 
 ## 核心功能
 
@@ -12,6 +12,8 @@ Current version **v1.10.0** (versionCode 22)
 - 🔒 **设备管理员反制**：枚举全机已激活的设备管理员，自动区分「知微自身 / 可信应用 / 未知第三方」；对可疑管理员一键撤销身份（`dpm remove-active-admin`），彻底斩断锁机勒索「改密码 + 锁死界面 + 阻止卸载」链条。撤销为可逆操作，**不卸载应用、不删数据**
 - ⚡ **内置特权（真·常驻守护进程）**：知微用 `app_process` 把自己的代码拉成常驻进程（`zhiwei_daemon`），以 shell（uid 2000）或 root（uid 0）身份长期持有权限。**拉起只需一次已有通道，之后权限就在知微自己手里——外部 Shizuku/Dhizuku 关掉授权、甚至卸载，daemon 照常执行**。执行链优先级：内置 daemon → Root → uid.system → 本机 ADB → Shizuku；daemon 在线时不做静默降级。本地 TCP 通信带私有 token 鉴权与签名校验，端口在 38271–38278 自动回退。在此基础上，知微还能作为特权宿主对外分发：第三方 App 通过 `content://com.zhiwei.security.provider` 发现服务、提交带理由的授权申请，危险命令 22 类强制拦截，每次授权与调用写入审计日志，关闸后 Provider 直接停止下发 Binder（协议 `IZhiweiService` v2）
 - 🛡️ **三按钮确认处置**：检测到确认病毒时只做可逆的冻结隔离，并强制弹出确认窗，由用户选择「卸载」/「本次忽略」/「加入白名单」——任何情况下都不会自动卸载
+- 🎚️ **音量键紧急止血**：音量键连按三次（2 秒内）只点杀**当前前台那一个**应用，立刻弹出「是它干的吗」确认窗并锁定包名与名称；点「一键删除」才真卸载，点「不是该应用」进入完整应用列表由用户自己点出真正的病毒。斩错不会造成任何数据损失
+- ♻️ **自愈重启压制**：恶意应用被强杀后常由自身服务或拉活链在数秒内爬回前台。斩杀命中后开启 90 秒观察窗，窗口内它再回前台即静默二次斩杀，把拉活扼在首轮
 - 📱 **应用管理**：黑/白名单管理，支持搜索与筛选
 - 🌐 **网络拦截**：VPN 层 DNS 域名过滤，内置 **277+ 条**规则（国内广告联盟 / 海外广告聚合平台 / 统计 SDK / 钓鱼与隧道回连域名），支持直接导入 **AdGuard / ABP / hosts** 三种格式的规则包
 - 🛡️ **防锁机守护**：前台服务实时监控，屏幕状态监听 + 新装应用检测 + 定期扫描
@@ -46,6 +48,8 @@ app/src/main/java/com/zhiwei/security/
 │   ├── AppScanner.kt         # 扫描引擎
 │   ├── KnownSafeApps.kt      # 内置可信应用/游戏白名单
 │   ├── ThreatResponder.kt    # 威胁统一处置中心（唯一出口）
+│   ├── ForegroundProbe.kt    # 前台取证链（无障碍实时 → UsageStats → 放弃）
+│   ├── KillWatch.kt          # 斩杀后自愈重启压制（跨进程状态文件 + 会话序号）
 │   ├── LocalAvScannerManager.kt  # 本地 AV 特征库引擎
 │   ├── CloudHashVerifier.kt  # 云端哈希复核
 │   ├── ScanEngineHub.kt      # 外部引擎抽象与结果合并
@@ -70,6 +74,8 @@ app/src/main/java/com/zhiwei/security/
     ├── ProtectScreen.kt      # 防护设置
     ├── SettingsScreen.kt     # 设置
     ├── ShieldWarnActivity.kt # 三按钮威胁确认窗
+    ├── KillConfirmActivity.kt # 三连击后的「是它干的吗」确认窗
+    ├── VirusPickerActivity.kt # 斩错后手动标定病毒应用的完整列表选择器
     ├── BuiltinPrivilegeScreen.kt # 内置特权控制台
     ├── AuthManageScreen.kt   # 授权管理（授予/撤销/白名单）
     ├── AuthGrantActivity.kt  # 第三方授权申请弹窗
